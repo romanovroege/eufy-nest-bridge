@@ -1,0 +1,3 @@
+PyChromecast>=14,<16
+
+keyring>=25,<26

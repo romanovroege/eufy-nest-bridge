@@ -1,0 +1,9 @@
+{
+  "name": "eufy-nest-bridge",
+  "version": "0.27.0",
+  "private": true,
+  "dependencies": {
+    "eufy-security-client": "3.8.0"
+  },
+  "license": "MIT"
+}
