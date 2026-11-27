@@ -15,3 +15,5 @@ The MIT license in this repository covers original bridge code only. The source 
 The earlier optional `oui.json` was derived from systemd 20-OUI.hwdb / IEEE MA-L, MA-M and MA-S registration data. It is not included in this repository because the precise snapshot and redistribution terms have not been verified. See https://github.com/systemd/systemd and https://standards.ieee.org/products-programs/regauth/.
 
 No comprehensive transitive license or vulnerability audit has been completed. Keep upstream notices with any future redistribution of dependencies.
+
+- Pillow: HPND license (see https://github.com/python-pillow/Pillow/blob/main/LICENSE). Installed separately by pip; not bundled in source.

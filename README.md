@@ -2,7 +2,7 @@
 
 **Experimental Windows bridge for Eufy doorbells, Google Nest displays and DLNA TVs — without Home Assistant.**
 
-![Version](https://img.shields.io/badge/version-0.27.0-blue) ![Platform](https://img.shields.io/badge/platform-Windows-blue) ![License](https://img.shields.io/badge/license-MIT-green)
+![Version](https://img.shields.io/badge/version-0.27.6-blue) ![Platform](https://img.shields.io/badge/platform-Windows-blue) ![License](https://img.shields.io/badge/license-MIT-green)
 
 When someone rings your Eufy doorbell, the bridge starts a camera session and sends the live video to selected displays on your home network. One camera session can serve multiple destinations.
 
@@ -62,3 +62,17 @@ None of these roadmap items are implemented in v0.27.
 ## License
 
 Original project code: [MIT](LICENSE). Dependencies have separate licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Unofficial community project, not affiliated with Eufy, Google or Philips.
+
+## Windows installer (packaging preview 0.27.5)
+
+Run `INSTALL-ONE-CLICK.bat` from a writable extracted directory, or build the Inno Setup installer using the GitHub Actions workflow **Build Windows installer**. The installer downloads missing prerequisites using Windows Package Manager (internet access and possibly elevation required). It launches dependency installation visibly; `OPEN.vbs` subsequently starts the dashboard without a Python console. Optional startup runs at user sign-in only. This is not a Windows service, and the dashboard must remain running. Close existing bridge instances before updating. The installer is unsigned and has not yet been compiled or tested on Windows in this packaging revision.
+
+## Display selection and responsive preview (0.27.5)
+
+One physical display is grouped by its discovered local IP address. Select its preferred protocol in the dropdown and click the device row to enable or disable it. The selected route is saved locally. Scroll the device list with the mouse wheel or scrollbar. The PC preview fits the available window while preserving the incoming source aspect ratio; the existing streaming output remains unchanged at 640 × 360. Install the new Pillow dependency by rerunning INSTALL-ONE-CLICK.bat.
+
+### Optional fast start (0.27.5)
+Enable **Snelle start: go2rtc gereedhouden** in Network & streaming with go2rtc selected. This starts an idle loopback-only process, not the camera. The process is reused for one session and closed afterwards; a fresh idle process is prepared after stopping. Disable the option to use the original cold start. Compare the Performance log entries, first frame and PLAYING timings. No camera wake-up or receiver playback API changes are included.
+
+## Smart profiles (0.27.6)
+Dashboard, Settings and Advanced tabs. Fast uses prewarmed MP4; Balanced and Stable use 9/15-second HLS buffers for Cast-only targets. DLNA retains MP4 for all presets. Resolution and bitrate are unchanged. Existing settings remain until a preset is selected.

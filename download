@@ -27,3 +27,5 @@ data/
 oui.json
 .DS_Store
 Thumbs.db
+
+dist/

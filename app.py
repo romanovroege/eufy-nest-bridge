@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, simpledialog, messagebox
+from tkinter import ttk, simpledialog, messagebox, filedialog
 import subprocess, threading, queue, json, os, socket, tempfile, secrets, time, shutil, base64, ipaddress
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -10,6 +10,9 @@ import dlna
 import go2rtc_setup
 import webbrowser
 import settings
+import device_menu
+from preview_scale import preview_image
+from PIL import ImageTk
 ROOT=Path(__file__).resolve().parent
 CAST_MODES={
  "Stabiel (15 s)":(3,5), "Sneller (12 s)":(3,4), "Snel (9 s)":(3,3),
@@ -18,63 +21,220 @@ CAST_MODES={
 def cast_profile(mode):return CAST_MODES.get(mode,CAST_MODES["Stabiel (15 s)"])
 class App:
  def __init__(self,r):
-  self.r=r; r.title('Eufy Nest Bridge 0.27 – prototype'); r.geometry('1240x900');r.minsize(900,700); self.q=queue.Queue(); self.proc=None; self.devices={}; self.cast=None; self.castmap={}; self.cast_busy=False; self.extra_targets=set(); self.browser=None; self.session=None; self.server=None; self.closed=False; self.previewwin=None; self.previewproc=None; self.previewframe=None; self.previewlock=threading.Lock(); self.previewimg=None
+  self.r=r; r.title('Eufy Nest Bridge 0.27.6'); r.geometry('1380x920');r.minsize(1080,760); self.q=queue.Queue(); self.proc=None; self.devices={}; self.cast=None; self.castmap={}; self.cast_busy=False; self.extra_targets=set(); self.browser=None; self.session=None; self.server=None; self.closed=False; self.previewwin=None; self.previewproc=None; self.previewframe=None; self.previewlock=threading.Lock(); self.previewimg=None; self.logwin=None; self.logbox=None; self.log_history=[]
   self.tmp=tempfile.TemporaryDirectory(); self.base=Path(self.tmp.name); self.token=secrets.token_urlsafe(24); self.base.joinpath(self.token).mkdir()
   self.user=tk.StringVar(); self.password=tk.StringVar(); self.device=tk.StringVar(); self.target=tk.StringVar(); self.seconds=tk.StringVar(value='60'); self.auto=tk.BooleanVar(value=False); self.safe=tk.BooleanVar(value=False)
-  self.saved=settings.load();self.saved_user=self.saved.get('user','');self.remember=tk.BooleanVar(value=bool(self.saved.get('remember',False)));self.reconnect=tk.BooleanVar(value=bool(self.saved.get('reconnect',False)));self.autosave_job=None;self.known_hosts=set(self.saved.get('known_hosts',[]));self.castmode=tk.StringVar(value=self.saved.get('castmode','Stabiel (15 s)'));self.target_summary=tk.StringVar()
+  self.saved=settings.load();self.protocol_prefs=dict(self.saved.get('protocol_prefs',{}));self.preview_raw=None;self.saved_user=self.saved.get('user','');self.remember=tk.BooleanVar(value=bool(self.saved.get('remember',False)));self.reconnect=tk.BooleanVar(value=bool(self.saved.get('reconnect',False)));self.autosave_job=None;self.known_hosts=set(self.saved.get('known_hosts',[]));self.castmode=tk.StringVar(value=self.saved.get('castmode','Stabiel (15 s)'));self.target_summary=tk.StringVar()
   self.p2pmode=tk.StringVar(value=self.saved.get("p2pmode","Automatisch"));self.route_status=tk.StringVar(value="P2P: nog niet verbonden");self.buffer_status=tk.StringVar(value="HLS: wacht op beeld");self.adaptive=tk.BooleanVar(value=self.saved.get("adaptive",True));self.active_p2p=None;self.transport=tk.StringVar(value=self.saved.get("transport","HLS (bestaande profielen)"))
-  self.go_status=tk.StringVar(value="go2rtc: controleren…");self.go_busy=False;self.go_ok=False
+  self.go_status=tk.StringVar(value="go2rtc: controleren…");self.go_busy=False;self.go_ok=False;self.warm_stream=None;self.warm_dir=None;self.warm_enabled=tk.BooleanVar(value=bool(self.saved.get("warm_enabled",False)));self.warm_status=tk.StringVar(value="Snelle start: uit")
   self.apply_theme()
-  frame=ttk.Frame(r,padding=14); frame.pack(fill='both',expand=True)
-  ttk.Label(frame,text='EUFY  /  NEST BRIDGE',font=('Segoe UI',21,'bold')).pack(anchor='w'); ttk.Label(frame,text='LIVE DASHBOARD   /   Camera · Cast · Netwerk').pack(anchor='w',pady=(0,4))
+  main=ttk.Frame(r,padding=18,style='App.TFrame'); main.pack(fill='both',expand=True)
+  hero=ttk.Frame(main,style='Hero.TFrame',padding=(18,16)); hero.pack(fill='x',pady=(0,12))
+  titlebar=ttk.Frame(hero,style='Hero.TFrame'); titlebar.pack(fill='x')
+  lefttitle=ttk.Frame(titlebar,style='Hero.TFrame'); lefttitle.pack(side='left',fill='x',expand=True)
+  ttk.Label(lefttitle,text='EUFY / NEST BRIDGE',style='HeroTitle.TLabel').pack(anchor='w')
+  ttk.Label(lefttitle,text='Modern live dashboard voor Eufy camera, Google Cast en DLNA-schermen',style='HeroSub.TLabel').pack(anchor='w',pady=(2,0))
+  topactions=ttk.Frame(titlebar,style='Hero.TFrame'); topactions.pack(side='right')
+  ttk.Button(topactions,text='Activiteitenlog',style='Ghost.TButton',command=self.open_log_window).pack(side='left',padx=(0,8))
+  ttk.Button(topactions,text='LAN-detectie',style='Secondary.TButton',command=self.lan_window).pack(side='left')
+
+  body=tk.PanedWindow(main,orient='horizontal',bg='#d6e1f0',bd=0,sashwidth=8,sashpad=1,showhandle=True,opaqueresize=True);body.pack(fill='both',expand=True)
+  left_shell=ttk.Frame(body,style='App.TFrame');right=ttk.Frame(body,style='App.TFrame')
+  body.add(left_shell,minsize=390,width=600);body.add(right,minsize=340,stretch='always')
+  self.split=body
+  self.left_canvas=tk.Canvas(left_shell,bg='#eef3f9',highlightthickness=0,bd=0)
+  left_scroll=ttk.Scrollbar(left_shell,orient='vertical',command=self.left_canvas.yview);left_scroll.pack(side='right',fill='y')
+  self.left_canvas.pack(side='left',fill='both',expand=True);self.left_canvas.configure(yscrollcommand=left_scroll.set)
+  left=ttk.Frame(self.left_canvas,style='App.TFrame');self.left_content=left
+  left_id=self.left_canvas.create_window((0,0),window=left,anchor='nw')
+  left.bind('<Configure>',lambda e:self.left_canvas.configure(scrollregion=self.left_canvas.bbox('all')))
+  self.left_canvas.bind('<Configure>',lambda e:self.left_canvas.itemconfigure(left_id,width=e.width))
+  r.bind_all('<MouseWheel>',self.scroll_left,add='+');r.bind_all('<Button-4>',self.scroll_left,add='+');r.bind_all('<Button-5>',self.scroll_left,add='+')
+
+  tabs=ttk.Notebook(left);tabs.pack(fill="x",pady=(0,8))
+  dashboard=ttk.Frame(tabs,padding=6);basic=ttk.Frame(tabs,padding=6);advanced=ttk.Frame(tabs,padding=6)
+  for pane,title in [(dashboard,"Dashboard"),(basic,"Instellingen"),(advanced,"Geavanceerd")]:tabs.add(pane,text=title)
+  self.profile=tk.StringVar(value=self.saved.get("smart_profile","Aangepast"));self.profile_note=tk.StringVar();self.profile_busy=False
+  account=self.collapsible(basic,'Account & beveiliging',True)
   for label,var,mask in [('Gedeeld Eufy-account',self.user,''),('Wachtwoord',self.password,'*')]:
-   row=ttk.Frame(frame);row.pack(fill='x',pady=3);ttk.Label(row,text=label,width=25).pack(side='left');ttk.Entry(row,textvariable=var,show=mask).pack(side='left',fill='x',expand=True)
-  ttk.Checkbutton(frame,text='Ik gebruik een apart, gedeeld Eufy-account',variable=self.safe).pack(anchor='w'); ttk.Button(frame,text='1. Verbind Eufy',command=self.connect).pack(anchor='w',pady=5)
-  prefs=ttk.Frame(frame);prefs.pack(fill='x');ttk.Checkbutton(prefs,text='Wachtwoord onthouden (DPAPI)',variable=self.remember).pack(side='left');ttk.Checkbutton(prefs,text='Automatisch Eufy verbinden',variable=self.reconnect).pack(side='left');ttk.Button(prefs,text='Instellingen opslaan',command=self.save_now).pack(side='left');ttk.Button(prefs,text='Wachtwoord vergeten',command=self.forget_password).pack(side='left')
-  # Source and destinations are deliberately independent.
-  route=ttk.Frame(frame);route.pack(fill='x',pady=6)
-  route.columnconfigure(0,weight=1);route.columnconfigure(1,weight=2)
-  sourcebox=ttk.LabelFrame(route,text='EUFY  /  Videobron',style='Source.TLabelframe',padding=9);sourcebox.grid(row=0,column=0,sticky='nsew',padx=(0,6))
-  ttk.Label(sourcebox,text='Kies één Eufy-camera').pack(anchor='w')
-  self.dev=ttk.Combobox(sourcebox,textvariable=self.device,state='readonly');self.dev.pack(fill='x',pady=5);self.dev.set('Selecteer deurbel na verbinden')
-  ttk.Label(sourcebox,text='De gekozen deurbel activeert de Cast-route.',wraplength=280).pack(anchor='w')
-  dest=ttk.LabelFrame(route,text='CAST  /  Beeldschermen',style='Dest.TLabelframe',padding=9);dest.grid(row=0,column=1,sticky='nsew')
-  controls=ttk.Frame(dest);controls.pack(fill='x')
-  ttk.Button(controls,text='Opnieuw zoeken',command=self.discover).pack(side='left');ttk.Button(controls,text='TV via IP',command=self.add_cast_ip).pack(side='left',padx=4);ttk.Button(controls,text='Alles',command=lambda:self.set_screen_selection(set(self.castmap)|set(self.selected_names()))).pack(side='left');ttk.Button(controls,text='Geen',command=lambda:self.set_screen_selection(set())).pack(side='left',padx=4)
-  sc=ttk.Frame(dest);sc.pack(fill='x',pady=4)
-  self.screen_canvas=tk.Canvas(sc,height=105,bg='#182437',highlightthickness=0);self.screen_canvas.pack(side='left',fill='x',expand=True)
+   row=ttk.Frame(account,style='CardInner.TFrame');row.pack(fill='x',pady=4);ttk.Label(row,text=label,style='Muted.TLabel').pack(anchor='w');ttk.Entry(row,textvariable=var,show=mask,style='Modern.TEntry').pack(fill='x')
+  ttk.Checkbutton(account,text='Ik gebruik een apart, gedeeld Eufy-account',variable=self.safe,style='Card.TCheckbutton').pack(anchor='w',pady=(4,8))
+  accbtns=ttk.Frame(account,style='CardInner.TFrame');accbtns.pack(fill='x')
+  ttk.Button(accbtns,text='1. Verbind Eufy',style='Accent.TButton',command=self.connect).pack(anchor='w',pady=3)
+  ttk.Checkbutton(accbtns,text='Wachtwoord onthouden (DPAPI)',variable=self.remember,style='Card.TCheckbutton').pack(anchor='w',pady=2)
+  ttk.Checkbutton(accbtns,text='Automatisch Eufy verbinden',variable=self.reconnect,style='Card.TCheckbutton').pack(anchor='w',pady=2)
+  prefrow=ttk.Frame(account,style='CardInner.TFrame');prefrow.pack(fill='x',pady=(10,0))
+  ttk.Button(prefrow,text='Instellingen opslaan',style='Secondary.TButton',command=self.save_now).pack(side='left')
+  ttk.Button(prefrow,text='Wachtwoord vergeten',style='Ghost.TButton',command=self.forget_password).pack(side='left',padx=8)
+
+  routecard=ttk.LabelFrame(dashboard,text='Live route',style='Card.TLabelframe',padding=12); routecard.pack(fill='x',pady=(0,10))
+  sourcebox=ttk.LabelFrame(routecard,text='EUFY  /  Videobron',style='Source.TLabelframe',padding=10);sourcebox.pack(fill='x',pady=(0,10))
+  ttk.Label(sourcebox,text='Kies één Eufy-camera',style='Muted.TLabel').pack(anchor='w')
+  self.dev=ttk.Combobox(sourcebox,textvariable=self.device,state='readonly',style='Modern.TCombobox');self.dev.pack(fill='x',pady=6);self.dev.set('Selecteer deurbel na verbinden')
+  ttk.Label(sourcebox,text='De gekozen deurbel activeert de cast-route voor jouw geselecteerde schermen.',style='Muted.TLabel',wraplength=360).pack(anchor='w')
+  dest=ttk.LabelFrame(routecard,text='CAST  /  Beeldschermen',style='Dest.TLabelframe',padding=10);dest.pack(fill='x')
+  controls=ttk.Frame(dest,style='CardInner.TFrame');controls.pack(fill='x')
+  ttk.Button(controls,text='Opnieuw zoeken',style='Secondary.TButton',command=self.discover).pack(side='left')
+  ttk.Button(controls,text='TV via IP',style='Ghost.TButton',command=self.add_cast_ip).pack(side='left',padx=6)
+  ttk.Button(controls,text='Alles',style='Ghost.TButton',command=self.select_all_screens).pack(side='left')
+  ttk.Button(controls,text='Geen',style='Ghost.TButton',command=lambda:self.set_screen_selection(set())).pack(side='left',padx=6)
+  sc=ttk.Frame(dest,style='CardInner.TFrame');sc.pack(fill='x',pady=6)
+  self.screen_canvas=tk.Canvas(sc,height=150,bg='#f6f8fc',highlightthickness=0);self.screen_canvas.pack(side='left',fill='x',expand=True)
   scroll=ttk.Scrollbar(sc,orient='vertical',command=self.screen_canvas.yview);scroll.pack(side='right',fill='y');self.screen_canvas.configure(yscrollcommand=scroll.set)
-  self.screen_list=ttk.Frame(self.screen_canvas);self.screen_window=self.screen_canvas.create_window((0,0),window=self.screen_list,anchor='nw')
+  self.screen_list=ttk.Frame(self.screen_canvas,style='List.TFrame');self.screen_window=self.screen_canvas.create_window((0,0),window=self.screen_list,anchor='nw')
   self.screen_list.bind('<Configure>',lambda e:self.screen_canvas.configure(scrollregion=self.screen_canvas.bbox('all')));self.screen_canvas.bind('<Configure>',lambda e:self.screen_canvas.itemconfigure(self.screen_window,width=e.width))
-  self.screen_vars={};ttk.Label(dest,textvariable=self.target_summary,style='Status.TLabel',wraplength=540).pack(anchor='w')
-  row=ttk.Frame(frame);row.pack(fill='x');ttk.Button(row,text='3. Livebeeld op PC (alleen PC)',command=lambda:self.start(False,True)).pack(side='left');ttk.Button(row,text='4. Test livebeeld → CAST',command=self.test_cast_camera).pack(side='left',padx=5);ttk.Button(row,text='Stop beeld',command=self.stop).pack(side='left');ttk.Button(row,text='Simuleer aanbellen → CAST',command=self.test_cast_camera).pack(side='left',padx=5)
-  row=ttk.Frame(frame);row.pack(fill='x',pady=8);ttk.Label(row,text='Weergaveduur (sec)').pack(side='left');ttk.Entry(row,textvariable=self.seconds,width=6).pack(side='left',padx=5);self.auto_button=tk.Button(row,command=self.toggle_auto,relief='flat',padx=12,pady=5,font=('Segoe UI',10,'bold'),activeforeground='white');self.auto_button.pack(side='left',padx=4);self.refresh_auto_button();ttk.Label(row,text='  Cast-start:').pack(side='left');ttk.Combobox(row,textvariable=self.castmode,values=tuple(CAST_MODES),state='readonly',width=17).pack(side='left')
-  net=ttk.LabelFrame(frame,text='Netwerk & streaming',padding=8);net.pack(fill='x',pady=4)
-  nr=ttk.Frame(net);nr.pack(fill='x');ttk.Label(nr,text='P2P-modus').pack(side='left');ttk.Combobox(nr,textvariable=self.p2pmode,values=('Automatisch','Alleen lokaal'),state='readonly',width=16).pack(side='left',padx=8);ttk.Label(nr,text='Wijziging actief na herstart app').pack(side='left');ttk.Checkbutton(nr,text='Bufferadvies automatisch',variable=self.adaptive).pack(side='right')
-  tr=ttk.Frame(net);tr.pack(fill='x',pady=4);ttk.Label(tr,text='Streamingroute').pack(side='left');ttk.Combobox(tr,textvariable=self.transport,values=('HLS (bestaande profielen)','go2rtc MP4 (experiment)'),state='readonly',width=28).pack(side='left',padx=8);ttk.Button(tr,text='Open lokale go2rtc-speler',command=self.open_local_player).pack(side='left');
-  gr=ttk.Frame(net);gr.pack(fill='x',pady=3);ttk.Label(gr,textvariable=self.go_status).pack(side='left');ttk.Button(gr,text='go2rtc herstellen',command=lambda:self.ensure_go2rtc(True)).pack(side='right')
-  nr=ttk.Frame(net);nr.pack(fill='x',pady=(5,0));ttk.Label(nr,textvariable=self.route_status,style='Status.TLabel').pack(side='left');ttk.Label(nr,textvariable=self.buffer_status,style='Status.TLabel').pack(side='right')
-  view=ttk.Frame(frame);view.pack(fill='both',expand=True,pady=4)
-  display=ttk.LabelFrame(view,text='Live videospeler',padding=5);display.pack(side='left',fill='both')
-  logpanel=ttk.LabelFrame(view,text='Activiteitenlog',padding=5);logpanel.pack(side='left',fill='both',expand=True,padx=(8,0))
-  self.logbox=tk.Text(logpanel,width=40,height=15,state='disabled',wrap='word',font=('Consolas',9),background='#101827',foreground='#d9e7f5',insertbackground='white',relief='flat',padx=8,pady=8);self.logbox.pack(fill='both',expand=True)
-  ttk.Button(logpanel,text='Kopieer activiteitenlog',command=self.copy_log).pack(anchor='e',pady=3)
-  self.source=ttk.Label(display,text='BRON: GEEN — selecteer een camera en start Livebeeld op PC',font=('Segoe UI',11,'bold'));self.source.pack(anchor='w')
-  self.previewlabel=ttk.Label(display,text='Geen videobeeld',anchor='center');self.previewlabel.pack(fill='x');self.blank=tk.PhotoImage(width=640,height=360);self.blank.put('#18202c',to=(0,0,640,360));self.previewlabel.configure(image=self.blank,compound='center',foreground='white')
-  self.media_info=ttk.Label(display,text='Codec: — | Bronresolutie: — | FPS: —');self.media_info.pack(anchor='w')
-  ttk.Button(display,text='Volledig scherm (Esc = terug)',command=self.fullscreen).pack(anchor='e');r.bind('<Escape>',lambda e:r.attributes('-fullscreen',False))
-  ttk.Button(frame,text='LAN-detectie (zonder Eufy-account)',command=self.lan_window).pack(anchor='w',pady=4)
+  self.screen_vars={};self.screen_canvas.bind('<MouseWheel>',self.scroll_screens);ttk.Label(dest,textvariable=self.target_summary,style='Status.TLabel',wraplength=440).pack(anchor='w',pady=(4,0))
+
+  actions=ttk.LabelFrame(dashboard,text='Acties',style='Card.TLabelframe',padding=12); actions.pack(fill='x',pady=(0,10))
+  btnrow=ttk.Frame(actions,style='CardInner.TFrame');btnrow.pack(fill='x')
+  ttk.Button(btnrow,text='3. Livebeeld op PC',style='Secondary.TButton',command=lambda:self.start(False,True)).pack(side='left')
+  ttk.Button(btnrow,text='4. Test livebeeld → CAST',style='Accent.TButton',command=self.test_cast_camera).pack(side='left',padx=6)
+  btnrow=ttk.Frame(actions,style='CardInner.TFrame');btnrow.pack(fill='x',pady=(4,0))
+  ttk.Button(btnrow,text='Stop beeld',style='Ghost.TButton',command=self.stop).pack(side='left')
+  ttk.Button(btnrow,text='Simuleer aanbellen → CAST',style='Ghost.TButton',command=self.test_cast_camera).pack(side='left',padx=6)
+  optrow=ttk.Frame(basic,style='CardInner.TFrame');optrow.pack(fill='x',pady=(10,0))
+  ttk.Label(optrow,text='Weergaveduur (sec)',style='Muted.TLabel').pack(side='left')
+  ttk.Entry(optrow,textvariable=self.seconds,width=6,style='Modern.TEntry').pack(side='left',padx=(6,10))
+  optrow=ttk.Frame(actions,style='CardInner.TFrame');optrow.pack(fill='x')
+  self.auto_button=tk.Button(optrow,command=self.toggle_auto,relief='flat',padx=12,pady=6,font=('Segoe UI',10,'bold'),activeforeground='white',borderwidth=0,highlightthickness=0);self.auto_button.pack(anchor='w',pady=5)
+  self.refresh_auto_button();optrow=ttk.Frame(advanced,style='CardInner.TFrame');optrow.pack(fill='x');ttk.Label(optrow,text='Cast-start',style='Muted.TLabel').pack(side='left',padx=(12,6));ttk.Combobox(optrow,textvariable=self.castmode,values=tuple(CAST_MODES),state='readonly',width=16,style='Modern.TCombobox').pack(side='left')
+
+  profiles=ttk.LabelFrame(basic,text='Kijkervaring',padding=12);profiles.pack(fill='x',pady=8)
+  ttk.Label(profiles,text='Kies een profiel; technische keuzes worden automatisch ingesteld.',wraplength=330).pack(anchor='w')
+  for name,description in [('Snel','Directe MP4-stream met voorbereide server.'),('Gebalanceerd','HLS met 9 seconden startbuffer; alleen Google Cast.'),('Stabiel','HLS met 15 seconden startbuffer; alleen Google Cast.')]:
+   ttk.Button(profiles,text=name,style='Secondary.TButton',command=lambda n=name:self.apply_profile(n)).pack(fill='x',pady=(8,0))
+   ttk.Label(profiles,text=description,wraplength=330).pack(anchor='w')
+  ttk.Label(profiles,textvariable=self.profile,style='Status.TLabel').pack(anchor='w',pady=6)
+  ttk.Label(profiles,textvariable=self.profile_note,wraplength=330).pack(anchor='w')
+  ttk.Label(profiles,text='DLNA gebruikt altijd de bestaande MP4-route. Beeldkwaliteit blijft gelijk.',wraplength=330).pack(anchor='w',pady=4)
+  net=self.collapsible(advanced,'Netwerk & streaming',True)
+  nr=ttk.Frame(net,style='CardInner.TFrame');nr.pack(fill='x')
+  ttk.Label(nr,text='P2P-modus',style='Muted.TLabel').pack(side='left');ttk.Combobox(nr,textvariable=self.p2pmode,values=('Automatisch','Alleen lokaal'),state='readonly',width=16,style='Modern.TCombobox').pack(side='left',padx=8);ttk.Label(net,text='P2P-wijziging actief na herstart app',style='Muted.TLabel').pack(anchor='w');ttk.Checkbutton(net,text='Bufferadvies automatisch',variable=self.adaptive,style='Card.TCheckbutton').pack(anchor='w')
+  tr=ttk.Frame(net,style='CardInner.TFrame');tr.pack(fill='x',pady=6);ttk.Label(tr,text='Streamingroute',style='Muted.TLabel').pack(side='left');ttk.Combobox(tr,textvariable=self.transport,values=('HLS (bestaande profielen)','go2rtc MP4 (experiment)'),state='readonly',width=22,style='Modern.TCombobox').pack(side='left',fill='x',expand=True,padx=4);ttk.Button(net,text='Open lokale go2rtc-speler',style='Ghost.TButton',command=self.open_local_player).pack(anchor='w')
+  gr=ttk.Frame(net,style='CardInner.TFrame');gr.pack(fill='x',pady=(0,4));ttk.Label(gr,textvariable=self.go_status,style='Status.TLabel').pack(side='left');ttk.Button(gr,text='go2rtc herstellen',style='Ghost.TButton',command=lambda:self.ensure_go2rtc(True)).pack(side='right')
+  ttk.Checkbutton(net,text='Snelle start: go2rtc gereedhouden',variable=self.warm_enabled,style='Card.TCheckbutton',command=self.update_warm).pack(anchor='w',pady=(4,0))
+  ttk.Label(net,textvariable=self.warm_status,style='Muted.TLabel',wraplength=330).pack(anchor='w')
+  sr=ttk.Frame(net,style='CardInner.TFrame');sr.pack(fill='x',pady=(4,0));ttk.Label(sr,textvariable=self.route_status,style='Muted.TLabel',wraplength=330).pack(anchor='w');ttk.Label(sr,textvariable=self.buffer_status,style='Muted.TLabel',wraplength=330).pack(anchor='w')
+
+  lanbar=ttk.Frame(advanced,style='App.TFrame');lanbar.pack(fill='x',pady=(0,6))
+  ttk.Button(lanbar,text='Lokale netwerkdetails tonen / verbergen',style='Ghost.TButton',command=lambda:self.lan_panel.pack_forget() if self.lan_panel.winfo_manager() else self.lan_panel.pack(fill='both',pady=(0,10))).pack(side='left')
   self.lan_busy=False; self.lan_rows=[]; self.lan_notes=[]; self.lanwin=None
-  panel=ttk.LabelFrame(frame,text='HomeBase 1 / lokale apparaten',padding=8);panel.pack(fill='both',pady=6)
-  self.mainstatus=ttk.Label(panel,text='Detectie wordt gestart');self.mainstatus.pack(anchor='w')
-  self.mainlist=ttk.Treeview(panel,columns=('ip','mac','name','hint','rtsp'),show='headings',height=3);self.mainlist.pack(fill='x')
+  panel=ttk.LabelFrame(advanced,text='HomeBase 1 / lokale apparaten',style='Card.TLabelframe',padding=10);self.lan_panel=panel
+  self.mainstatus=ttk.Label(panel,text='Detectie wordt gestart',style='Muted.TLabel');self.mainstatus.pack(anchor='w')
+  self.mainlist=ttk.Treeview(panel,columns=('ip','mac','name','hint','rtsp'),show='headings',height=4,style='Modern.Treeview');self.mainlist.pack(fill='x',pady=6)
   for c,t,w in zip(('ip','mac','name','hint','rtsp'),('IP','MAC','Hostnaam','Fabrikant / herkenning','RTSP'),(105,135,150,230,200)):self.mainlist.heading(c,text=t);self.mainlist.column(c,width=w)
-  bar=ttk.Frame(panel);bar.pack(fill='x',pady=4);ttk.Button(bar,text='Opnieuw scannen',command=lambda:self.scan_lan(True)).pack(side='left');ttk.Label(bar,text='  Handmatig IP:').pack(side='left');self.manualip=tk.StringVar();ttk.Entry(bar,textvariable=self.manualip,width=18).pack(side='left');ttk.Button(bar,text='Controleer IP',command=self.manual_lan).pack(side='left');self.mainlist.bind('<<TreeviewSelect>>',self.pick_ip)
-  self.restore_settings();self.refresh_auto_button();self.render_screens();r.after(1200,self.ensure_go2rtc);self.log('v0.27: instellingen geladen; automatisch aanbellen '+('aan' if self.auto.get() else 'uit')+'.');r.protocol('WM_DELETE_WINDOW',self.close);r.after(100,self.poll);r.after(500,lambda:self.scan_lan(True));r.after(800,self.discover)
+  bar=ttk.Frame(panel,style='CardInner.TFrame');bar.pack(fill='x');ttk.Button(bar,text='Opnieuw scannen',style='Secondary.TButton',command=lambda:self.scan_lan(True)).pack(side='left');ttk.Label(bar,text='Handmatig IP:',style='Muted.TLabel').pack(side='left',padx=(10,4));self.manualip=tk.StringVar();ttk.Entry(bar,textvariable=self.manualip,width=18,style='Modern.TEntry').pack(side='left');ttk.Button(bar,text='Controleer IP',style='Ghost.TButton',command=self.manual_lan).pack(side='left',padx=6);self.mainlist.bind('<<TreeviewSelect>>',self.pick_ip)
+
+  display=ttk.LabelFrame(right,text='Live videospeler',style='Card.TLabelframe',padding=12);display.pack(fill='both',expand=True)
+  header=ttk.Frame(display,style='CardInner.TFrame');header.pack(fill='x',pady=(0,8))
+  self.source=ttk.Label(header,text='BRON: GEEN — selecteer een camera en start Livebeeld op PC',style='PlayerTitle.TLabel');self.source.pack(anchor='w',fill='x');header.bind('<Configure>',lambda e:self.source.configure(wraplength=max(100,e.width-10)))
+  ttk.Button(header,text='Volledig scherm',style='Secondary.TButton',command=self.fullscreen).pack(anchor='e');r.bind('<Escape>',lambda e:r.attributes('-fullscreen',False))
+  self.preview_area=tk.Frame(display,bg='#0f172a',width=720,height=480,highlightthickness=1,highlightbackground='#d6e1f0');self.preview_area.pack(fill='both',expand=True);self.preview_area.pack_propagate(False)
+  self.previewlabel=tk.Label(self.preview_area,text='Geen videobeeld',anchor='center',bg='#0f172a',fg='#ffffff',font=('Segoe UI',12));self.previewlabel.place(relx=0,rely=0,relwidth=1,relheight=1)
+  self.blank=tk.PhotoImage(width=1,height=1);self.previewlabel.configure(image=self.blank,compound='center');self.preview_area.bind('<Configure>',lambda e:self.draw_preview())
+  footer=ttk.Frame(display,style='CardInner.TFrame');footer.pack(fill='x',pady=(8,0))
+  self.media_info=ttk.Label(footer,text='Codec: — | Bronresolutie: — | FPS: —',style='Muted.TLabel');self.media_info.pack(anchor='w',fill='x');footer.bind('<Configure>',lambda e:self.media_info.configure(wraplength=max(100,e.width-10)))
+  ttk.Button(footer,text='Troubleshooting / logboek',style='Ghost.TButton',command=self.open_log_window).pack(side='right')
+
+  self.restore_settings();self.refresh_auto_button();self.profile_note.set("Bestaande instellingen behouden; kies een profiel om ze te wijzigen.");
+  for var in (self.transport,self.castmode,self.warm_enabled,self.adaptive,self.p2pmode):var.trace_add("write",self.profile_changed)
+  if not self.saved.get("user"):tabs.select(basic)
+  self.refresh_auto_button();self.render_screens();r.after(1200,self.ensure_go2rtc);self.log('v0.27.6: instellingen geladen; automatisch aanbellen '+('aan' if self.auto.get() else 'uit')+'.');r.protocol('WM_DELETE_WINDOW',self.close);r.after(100,self.poll);r.after(500,lambda:self.scan_lan(True));r.after(800,self.discover)
+ def profile_changed(self,*args):
+  if not self.profile_busy:
+   self.profile.set('Aangepast');self.profile_note.set('Technische instellingen handmatig gewijzigd.');self.schedule_save()
+ def apply_profile(self,name):
+  if self.session:
+   self.profile_note.set('Stop eerst het livebeeld om een profiel te wijzigen.');return
+  self.profile_busy=True
+  try:
+   has_dlna=any('[DLNA' in n for n in self.selected_names())
+   direct=name=='Snel' or has_dlna
+   self.transport.set('go2rtc MP4 (experiment)' if direct else 'HLS (bestaande profielen)')
+   self.castmode.set('Snel (9 s)' if name in ('Snel','Gebalanceerd') else 'Stabiel (15 s)')
+   self.warm_enabled.set(direct);self.adaptive.set(True);self.profile.set(name)
+   self.profile_note.set('DLNA vereist MP4; dezelfde directe route blijft actief.' if has_dlna else 'Profiel actief bij de volgende stream.')
+  finally:self.profile_busy=False
+  self.save_preferences();self.r.after_idle(self.update_warm);self.log('Kijkprofiel: '+name)
+ def collapsible(self,parent,title,expanded=True):
+  shell=ttk.Frame(parent,style='CardInner.TFrame',padding=8);shell.pack(fill='x',pady=(0,10))
+  panel=ttk.Frame(shell,style='CardInner.TFrame',padding=(4,8))
+  def toggle():
+   if panel.winfo_manager():panel.pack_forget();button.configure(text='＋  '+title)
+   else:panel.pack(fill='x');button.configure(text='−  '+title)
+  button=ttk.Button(shell,text=('−  ' if expanded else '＋  ')+title,style='Ghost.TButton',command=toggle);button.pack(fill='x')
+  if expanded:panel.pack(fill='x')
+  return panel
+ def scroll_left(self,event):
+  widget=event.widget
+  # Nested device list and comboboxes retain their own wheel behaviour.
+  while widget is not None:
+   if widget is self.screen_canvas or widget is self.screen_list or isinstance(widget,(ttk.Combobox,tk.Text,ttk.Treeview)):return
+   if widget is self.left_canvas:
+    delta=getattr(event,'delta',0);step=-1 if getattr(event,'num',0)==4 or delta>0 else 1
+    self.left_canvas.yview_scroll(step*3,'units');return 'break'
+   widget=getattr(widget,'master',None)
  def apply_theme(self):
-  self.r.configure(bg='#101827');self.r.option_add('*Toplevel.background','#101827');self.r.option_add('*Font','{Segoe UI} 10')
-  st=ttk.Style(self.r);st.theme_use('clam');st.configure('.',background='#182437',foreground='#e6eef8',font=('Segoe UI',10),bordercolor='#34465f',lightcolor='#34465f',darkcolor='#34465f',troughcolor='#101827',fieldbackground='#101827');st.configure('TFrame',background='#182437');st.configure('TLabel',background='#182437');st.configure('Status.TLabel',foreground='#6ee7d2',font=('Segoe UI',10,'bold'));st.configure('TButton',background='#28486c',foreground='#ffffff',padding=(9,5));st.map('TButton',background=[('active','#36679b'),('pressed','#1f3855')]);st.configure('TCombobox',fieldbackground='#101827',foreground='#e6eef8',arrowcolor='#e6eef8');st.map('TCombobox',fieldbackground=[('readonly','#101827')],foreground=[('readonly','#e6eef8')]);st.configure('TEntry',fieldbackground='#101827',insertcolor='#ffffff');st.configure('TCheckbutton',indicatorbackground='#101827');st.map('TCheckbutton',background=[('active','#22334b')]);st.configure('TLabelframe',background='#182437');st.configure('TLabelframe.Label',background='#182437',foreground='#8bc7ff',font=('Segoe UI',10,'bold'));st.configure('Treeview',background='#101827',fieldbackground='#101827',foreground='#e6eef8',rowheight=24);st.configure('Treeview.Heading',background='#28486c',foreground='#ffffff');st.map('Treeview',background=[('selected','#285b91')]);self.r.option_add('*TCombobox*Listbox.background','#101827');self.r.option_add('*TCombobox*Listbox.foreground','#e6eef8')
-  st.configure('Source.TLabelframe.Label',foreground='#f87171');st.configure('Dest.TLabelframe.Label',foreground='#4ade80')
+  self.r.configure(bg='#eef3f9');self.r.option_add('*Font','{Segoe UI} 10')
+  st=ttk.Style(self.r);st.theme_use('clam')
+  st.configure('.',background='#eef3f9',foreground='#16324f',font=('Segoe UI',10),bordercolor='#d7e3f1',lightcolor='#ffffff',darkcolor='#d7e3f1',troughcolor='#eef3f9',fieldbackground='#ffffff')
+  st.configure('App.TFrame',background='#eef3f9')
+  st.configure('Hero.TFrame',background='#ffffff',relief='flat')
+  st.configure('HeroTitle.TLabel',background='#ffffff',foreground='#16324f',font=('Segoe UI',22,'bold'))
+  st.configure('HeroSub.TLabel',background='#ffffff',foreground='#5d7391',font=('Segoe UI',10))
+  st.configure('TLabel',background='#eef3f9',foreground='#16324f')
+  st.configure('Muted.TLabel',background='#eef3f9',foreground='#5d7391')
+  st.configure('Status.TLabel',background='#eef3f9',foreground='#1459a8',font=('Segoe UI',10,'bold'))
+  st.configure('PlayerTitle.TLabel',background='#eef3f9',foreground='#16324f',font=('Segoe UI',11,'bold'))
+  st.configure('Card.TLabelframe',background='#ffffff',borderwidth=1,relief='solid')
+  st.configure('Card.TLabelframe.Label',background='#ffffff',foreground='#16324f',font=('Segoe UI',10,'bold'))
+  st.configure('Source.TLabelframe',background='#ffffff',borderwidth=1,relief='solid')
+  st.configure('Source.TLabelframe.Label',background='#ffffff',foreground='#b42332',font=('Segoe UI',10,'bold'))
+  st.configure('Dest.TLabelframe',background='#ffffff',borderwidth=1,relief='solid')
+  st.configure('Dest.TLabelframe.Label',background='#ffffff',foreground='#137244',font=('Segoe UI',10,'bold'))
+  st.configure('TFrame',background='#eef3f9');st.configure('CardInner.TFrame',background='#ffffff');st.configure('List.TFrame',background='#f6f8fc')
+  st.configure('Accent.TButton',background='#1677ff',foreground='#ffffff',padding=(12,8),borderwidth=0)
+  st.map('Accent.TButton',background=[('active','#0f63d1'),('pressed','#0c56b8')])
+  st.configure('Secondary.TButton',background='#ebf3ff',foreground='#1459a8',padding=(12,8),borderwidth=0)
+  st.map('Secondary.TButton',background=[('active','#d9eaff'),('pressed','#c8e0ff')])
+  st.configure('Ghost.TButton',background='#f4f7fb',foreground='#4d6480',padding=(11,8),borderwidth=0)
+  st.map('Ghost.TButton',background=[('active','#e9eff7'),('pressed','#dce7f3')])
+  st.configure('TCheckbutton',background='#ffffff',foreground='#4d6480')
+  st.configure('Card.TCheckbutton',background='#ffffff',foreground='#4d6480')
+  st.map('TCheckbutton',background=[('active','#ffffff')]);st.map('Card.TCheckbutton',background=[('active','#ffffff')])
+  st.configure('Modern.TCombobox',fieldbackground='#ffffff',foreground='#16324f',arrowcolor='#4d6480',padding=4)
+  st.map('Modern.TCombobox',fieldbackground=[('readonly','#ffffff')],foreground=[('readonly','#16324f')])
+  st.configure('Modern.TEntry',fieldbackground='#ffffff',foreground='#16324f',padding=6)
+  st.configure('Treeview',background='#ffffff',fieldbackground='#ffffff',foreground='#16324f',rowheight=26,bordercolor='#d7e3f1');st.configure('Modern.Treeview',background='#ffffff',fieldbackground='#ffffff',foreground='#16324f',rowheight=26,bordercolor='#d7e3f1')
+  st.configure('Treeview.Heading',background='#f7faff',foreground='#4d6480',font=('Segoe UI',9,'bold'));st.configure('Modern.Treeview.Heading',background='#f7faff',foreground='#4d6480',font=('Segoe UI',9,'bold'))
+  st.map('Treeview',background=[('selected','#dceafe')]);st.map('Modern.Treeview',background=[('selected','#dceafe')])
+  self.r.option_add('*TCombobox*Listbox.background','#ffffff');self.r.option_add('*TCombobox*Listbox.foreground','#16324f')
+ def open_log_window(self):
+  if self.logwin and self.logwin.winfo_exists():self.logwin.lift();self.logwin.focus_force();return
+  self.logwin=tk.Toplevel(self.r);self.logwin.title('Activiteitenlog / Troubleshooting');self.logwin.geometry('980x560');self.logwin.configure(bg='#eef3f9')
+  wrap=ttk.Frame(self.logwin,padding=16,style='App.TFrame');wrap.pack(fill='both',expand=True)
+  head=ttk.Frame(wrap,style='App.TFrame');head.pack(fill='x',pady=(0,10))
+  ttk.Label(head,text='Activiteitenlog',style='HeroTitle.TLabel').pack(anchor='w')
+  ttk.Label(head,text='Gebruik dit scherm voor troubleshooting, kopiëren en exporteren van logs.',style='HeroSub.TLabel').pack(anchor='w')
+  bar=ttk.Frame(wrap,style='App.TFrame');bar.pack(fill='x',pady=(0,8))
+  ttk.Button(bar,text='Kopieer log',style='Secondary.TButton',command=self.copy_log).pack(side='left')
+  ttk.Button(bar,text='Opslaan als .txt',style='Ghost.TButton',command=self.save_log_file).pack(side='left',padx=6)
+  ttk.Button(bar,text='Leegmaken',style='Ghost.TButton',command=self.clear_log).pack(side='left')
+  ttk.Button(bar,text='Sluiten',style='Ghost.TButton',command=self.logwin.destroy).pack(side='right')
+  card=ttk.LabelFrame(wrap,text='Loguitvoer',style='Card.TLabelframe',padding=8);card.pack(fill='both',expand=True)
+  self.logbox=tk.Text(card,width=80,height=24,state='disabled',wrap='word',font=('Consolas',9),background='#0f172a',foreground='#e2e8f0',insertbackground='white',relief='flat',padx=10,pady=10)
+  self.logbox.pack(fill='both',expand=True)
+  self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.insert('end',''.join(self.log_history));self.logbox.see('end');self.logbox.configure(state='disabled')
+  self.logwin.protocol('WM_DELETE_WINDOW',self.logwin.destroy)
+ def save_log_file(self):
+  filename=filedialog.asksaveasfilename(parent=self.logwin or self.r,title='Activiteitenlog opslaan',defaultextension='.txt',filetypes=[('Tekstbestand','*.txt'),('Alle bestanden','*.*')])
+  if not filename:return
+  Path(filename).write_text(''.join(self.log_history),encoding='utf-8')
+  self.log('Activiteitenlog opgeslagen: '+str(filename))
+ def clear_log(self):
+  self.log_history=[]
+  if self.logbox and self.logbox.winfo_exists():
+   self.logbox.configure(state='normal');self.logbox.delete('1.0','end');self.logbox.configure(state='disabled')
  def restore_settings(self):
   d=self.saved
   for var,key,default in [(self.user,'user',''),(self.device,'device','Selecteer deurbel na verbinden'),(self.target,'target',''),(self.seconds,'seconds','60'),(self.manualip,'manualip','')]:
@@ -83,7 +243,8 @@ class App:
   if self.remember.get() and self.user.get():
    try:self.password.set(settings.get_password(self.user.get()) or '');self.log('Versleuteld wachtwoord geladen.' if self.password.get() else 'Geen opgeslagen wachtwoord gevonden.')
    except Exception:self.log('Windows-kluis niet beschikbaar; vul wachtwoord handmatig in.')
-  for var in (self.user,self.device,self.target,self.seconds,self.manualip,self.safe,self.auto,self.remember,self.reconnect,self.castmode,self.p2pmode,self.adaptive,self.transport):var.trace_add('write',self.schedule_save)
+  for var in (self.user,self.device,self.target,self.seconds,self.manualip,self.safe,self.auto,self.remember,self.reconnect,self.castmode,self.p2pmode,self.adaptive,self.transport,self.warm_enabled):var.trace_add('write',self.schedule_save)
+  self.transport.trace_add("write",lambda *a:self.r.after_idle(self.update_warm))
   self.update_target_summary()
   self.target.trace_add('write',lambda *a:self.update_target_summary())
   if self.reconnect.get() and self.safe.get() and self.password.get():self.r.after(1800,self.connect)
@@ -107,7 +268,7 @@ class App:
    user=self.user.get().strip()
    if self.saved_user and (self.saved_user!=user or not self.remember.get()) and self.saved.get('remember'):
     settings.forget(self.saved_user)
-   d=dict(user=user,device=self.device.get(),target=self.target.get(),seconds=self.seconds.get(),manualip=self.manualip.get(),safe=self.safe.get(),auto=self.auto.get(),remember=self.remember.get(),reconnect=self.reconnect.get(),extra_targets=sorted(self.extra_targets),known_hosts=sorted(self.known_hosts),castmode=self.castmode.get(),p2pmode=self.p2pmode.get(),adaptive=self.adaptive.get(),transport=self.transport.get())
+   d=dict(user=user,device=self.device.get(),target=self.target.get(),seconds=self.seconds.get(),manualip=self.manualip.get(),safe=self.safe.get(),auto=self.auto.get(),remember=self.remember.get(),reconnect=self.reconnect.get(),extra_targets=sorted(self.extra_targets),protocol_prefs=self.protocol_prefs,known_hosts=sorted(self.known_hosts),castmode=self.castmode.get(),p2pmode=self.p2pmode.get(),adaptive=self.adaptive.get(),transport=self.transport.get(),warm_enabled=self.warm_enabled.get(),smart_profile=self.profile.get())
    settings.save(d);self.saved=d;self.saved_user=user
   except Exception as e:self.log('Instellingen opslaan mislukt: '+type(e).__name__)
  def save_now(self):
@@ -124,7 +285,8 @@ class App:
  def fullscreen(self):
   self.r.attributes('-fullscreen',not bool(self.r.attributes('-fullscreen')))
  def copy_log(self):
-  self.r.clipboard_clear();self.r.clipboard_append(self.logbox.get('1.0','end-1c'))
+  data=''.join(self.log_history).rstrip()
+  self.r.clipboard_clear();self.r.clipboard_append(data)
  def pick_ip(self,event):
   sel=self.mainlist.selection()
   if sel:self.manualip.set(self.mainlist.item(sel[0],'values')[0])
@@ -167,7 +329,9 @@ class App:
    except Exception as e:self.q.put(dict(type='lan',rows=[],notes=[str(e)]))
   threading.Thread(target=work,daemon=True).start()
  def log(self,s):
-  self.logbox.configure(state='normal');self.logbox.insert('end',time.strftime('%H:%M:%S')+'  '+str(s)+'\n');self.logbox.see('end');self.logbox.configure(state='disabled')
+  line=time.strftime('%H:%M:%S')+'  '+str(s)+'\n';self.log_history.append(line)
+  if self.logbox and self.logbox.winfo_exists():
+   self.logbox.configure(state='normal');self.logbox.insert('end',line);self.logbox.see('end');self.logbox.configure(state='disabled')
  def send(self,m):
   if not self.proc or self.proc.poll() is not None: raise RuntimeError('Eufy is niet verbonden')
   self.proc.stdin.write(json.dumps(m)+'\n');self.proc.stdin.flush()
@@ -201,12 +365,17 @@ class App:
    except Exception as e:self.q.put(dict(type='log',message='DLNA zoeken mislukt: '+str(e)))
   threading.Thread(target=scan_dlna,daemon=True).start()
   threading.Thread(target=work,daemon=True).start()
+ def draw_preview(self):
+  if not self.preview_raw or not self.session or not self.session.get('preview'):return
+  image=preview_image(self.preview_raw,self.session.get('source_size'),(self.preview_area.winfo_width(),self.preview_area.winfo_height()))
+  self.previewimg=ImageTk.PhotoImage(image);self.previewlabel.configure(image=self.previewimg,text='')
  def show_preview(self):
+  self.preview_raw=None
   self.previewlabel.configure(image=self.blank,text='Wachten op eerste videoframe...',compound='center')
  def selected_names(self):
   primary=self.target.get();return ([primary] if primary else [])+sorted(self.extra_targets-{primary})
  def update_target_summary(self):
-  self.target_summary.set(f'{len(self.selected_names())} geselecteerd: '+(', '.join(self.selected_names()) or 'geen'))
+  names=set(self.selected_names());groups=self.screen_groups();active=[device_menu.base_name(device_menu.preferred_route([n for n in routes if n in names],names,self.protocol_prefs,key)) for key,routes in groups.items() if names.intersection(routes)];self.target_summary.set(f'{len(active)} geselecteerd: '+(', '.join(active) or 'geen'))
  def add_cast_ip(self):
   raw=simpledialog.askstring('TV toevoegen','Lokaal IPv4-adres van de TV/Chromecast (TV ingeschakeld):',parent=self.r)
   if not raw:return
@@ -214,29 +383,48 @@ class App:
    ip=ipaddress.IPv4Address(raw.strip());assert ip.is_private and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local), 'Gebruik een lokaal IP-adres.'
   except (ValueError,AssertionError):messagebox.showwarning('IP','Vul een geldig lokaal IPv4-adres in.');return
   self.known_hosts.add(str(ip));self.save_preferences();self.log('Bekend Cast-IP toegevoegd: '+str(ip));self.discover()
+ def screen_groups(self):
+  return device_menu.group_routes(self.castmap,self.selected_names(),self.protocol_prefs)
+ def scroll_screens(self,event):
+  step=-int(event.delta/120) if event.delta else 0
+  if not step and event.delta:step=-1 if event.delta>0 else 1
+  self.screen_canvas.yview_scroll(step,'units');return 'break'
+ def bind_screen_scroll(self,widget):
+  widget.bind('<MouseWheel>',self.scroll_screens)
+  for child in widget.winfo_children():self.bind_screen_scroll(child)
+ def select_all_screens(self):
+  self.set_screen_selection({device_menu.preferred_route(routes,self.selected_names(),self.protocol_prefs,key) for key,routes in self.screen_groups().items()})
  def render_screens(self):
-  selected=set(self.selected_names());self.screen_vars={}
+  selected=set(self.selected_names());self.screen_vars={};self.screen_choices={};scroll_pos=self.screen_canvas.yview()[0]
   for widget in self.screen_list.winfo_children():widget.destroy()
-  names=sorted(set(self.castmap)|selected,key=str.casefold)
-  if not names:ttk.Label(self.screen_list,text='Nog geen schermen gevonden. Zet de TV aan en zoek opnieuw.').pack(anchor='w');return
-  for name in names:
-   c=self.castmap.get(name)
-   row=ttk.Frame(self.screen_list);row.pack(fill='x',pady=1)
-   button=tk.Button(row,anchor='w',relief='flat',bd=0,padx=8,pady=4,font=('Segoe UI',10),command=lambda n=name:self.toggle_screen(n))
-   button.pack(side='left',fill='x',expand=True);self.screen_vars[name]=button
-   ttk.Label(row,text=('Gevonden · '+str(c.cast_info.model_name or '') if c else 'Niet gevonden'),foreground='#86efac' if c else '#a7b3c5').pack(side='right')
-  self.refresh_screen_buttons()
+  groups=self.screen_groups()
+  if not groups:ttk.Label(self.screen_list,text='Nog geen schermen gevonden. Zet de TV aan en zoek opnieuw.').pack(anchor='w');return
+  for key,routes in sorted(groups.items(),key=lambda x:device_menu.base_name(x[1][0]).casefold()):
+   name=device_menu.preferred_route(routes,selected,self.protocol_prefs,key)
+   row=ttk.Frame(self.screen_list);row.pack(fill='x',pady=2)
+   button=tk.Button(row,anchor='w',relief='flat',bd=0,padx=8,pady=4,font=('Segoe UI',10),command=lambda k=key:self.toggle_screen(k))
+   button.pack(side='left',fill='x',expand=True);self.screen_vars[key]=button
+   options={device_menu.protocol(n):n for n in routes};v=tk.StringVar(value=device_menu.protocol(name));self.screen_choices[key]=(routes,options,v)
+   combo=ttk.Combobox(row,textvariable=v,values=list(options),state='readonly',width=13);combo.pack(side='right',padx=4);combo.bind('<<ComboboxSelected>>',lambda e,k=key:self.change_protocol(k))
+   ttk.Label(row,text='Gevonden' if name in self.castmap else 'Offline',foreground='#137244' if name in self.castmap else '#526579').pack(side='right')
+   self.bind_screen_scroll(row)
+  self.refresh_screen_buttons();self.screen_list.update_idletasks();self.screen_canvas.configure(scrollregion=self.screen_canvas.bbox('all'));self.screen_canvas.yview_moveto(scroll_pos)
  def refresh_screen_buttons(self):
   selected=set(self.selected_names())
-  for name,button in self.screen_vars.items():
-   active=name in selected
-   button.configure(text=('✓  Geselecteerd   ' if active else '□  Selecteren   ')+name,bg='#205c43' if active else '#101827',fg='#ffffff',activebackground='#2c7355',activeforeground='#ffffff')
+  for key,button in self.screen_vars.items():
+   routes,options,v=self.screen_choices[key];name=options[v.get()];active=bool(set(routes)&selected)
+   button.configure(text=('✓  Geselecteerd   ' if active else '□  Selecteren   ')+device_menu.base_name(name),bg='#d9f3e5' if active else '#f0f4f9',fg='#145c3d' if active else '#16324f',activebackground='#cce7f8',activeforeground='#16324f')
   self.update_target_summary()
- def toggle_screen(self,name):
-  names=set(self.selected_names())
-  if name in names:names.remove(name)
-  else:names.add(name)
-  self.set_screen_selection(names,False)
+ def change_protocol(self,key):
+  routes,options,v=self.screen_choices[key];name=options[v.get()];self.protocol_prefs[key]=name
+  selected=set(self.selected_names());active=bool(selected.intersection(routes));selected.difference_update(routes)
+  if active:selected.add(name)
+  self.set_screen_selection(selected)
+ def toggle_screen(self,key):
+  routes,options,v=self.screen_choices[key];name=options[v.get()];self.protocol_prefs[key]=name
+  selected=set(self.selected_names());active=bool(selected.intersection(routes));selected.difference_update(routes)
+  if not active:selected.add(name)
+  self.set_screen_selection(selected,False)
  def set_screen_selection(self,names,render=True):
   names=set(names);primary=self.target.get()
   if primary not in names:primary=next(iter(sorted(names & set(self.castmap))),next(iter(sorted(names)),''))
@@ -245,7 +433,7 @@ class App:
   else:self.refresh_screen_buttons()
   self.log('Schermen opgeslagen: '+(', '.join(self.selected_names()) or 'geen'))
  def available_targets(self):
-  names=self.selected_names();available=[(n,self.castmap[n]) for n in names if n in self.castmap]
+  names=self.selected_names();names=[device_menu.preferred_route([n for n in routes if n in names],names,self.protocol_prefs,key) for key,routes in self.screen_groups().items() if set(routes).intersection(names)];available=[(n,self.castmap[n]) for n in names if n in self.castmap]
   dlna_hosts={str(c.cast_info.host) for n,c in available if isinstance(c,dlna.Renderer)}
   available=[(n,c) for n,c in available if isinstance(c,dlna.Renderer) or str(c.cast_info.host) not in dlna_hosts]
   seen=set();unique=[]
@@ -266,9 +454,36 @@ class App:
    except Exception as e:
     if self.session is s:self.q.put(dict(type="log",message=f"{name}: voorbereiding niet gelukt; normale Cast-poging blijft beschikbaar."))
   for name,c in s["targets"]:threading.Thread(target=work,args=(name,c),daemon=True).start()
+ def discard_warm(self):
+  stream,folder=self.warm_stream,self.warm_dir
+  self.warm_stream=None;self.warm_dir=None
+  if stream:stream.close()
+  if folder:shutil.rmtree(folder,ignore_errors=True)
+ def update_warm(self):
+  if self.closed:return
+  if not self.warm_enabled.get() or self.transport.get()!='go2rtc MP4 (experiment)':
+   self.discard_warm();self.warm_status.set('Snelle start: uit');return
+  if self.session:self.warm_status.set('Snelle start: camerasessie actief');return
+  if not self.go_ok or self.go_busy:self.warm_status.set('Snelle start: wacht op go2rtc');return
+  if self.warm_stream and self.warm_stream.proc.poll() is None:return
+  self.discard_warm()
+  self.warm_status.set('Snelle start: lokale server voorbereiden')
+  folder=Path(tempfile.mkdtemp(prefix='warm-',dir=self.base))
+  try:
+   started=time.monotonic();self.warm_stream=localstream.LocalStream(ROOT,folder);self.warm_dir=folder
+   self.warm_status.set('Snelle start: gereed (camera uit)');self.log(f'Performance: go2rtc vooraf gereed in {time.monotonic()-started:.2f} s; geen camera gestart.')
+  except Exception as e:
+   shutil.rmtree(folder,ignore_errors=True);self.warm_status.set('Snelle start: normale start beschikbaar');self.log('Performance: voorbereiden mislukt: '+type(e).__name__)
+ def acquire_local(self,folder):
+  started=time.monotonic()
+  if self.warm_enabled.get() and self.warm_stream and self.warm_stream.proc.poll() is None:
+   stream,workdir=self.warm_stream,self.warm_dir;self.warm_stream=None;self.warm_dir=None
+   self.session['warm_dir']=workdir;self.warm_status.set('Snelle start: camerasessie actief');self.log('Performance: vooraf gestarte go2rtc overgenomen.');return stream
+  self.discard_warm();stream=localstream.LocalStream(ROOT,folder);self.log(f'Performance: normale go2rtc-start {time.monotonic()-started:.2f} s.');return stream
  def ensure_go2rtc(self,repair=False):
   if self.go_busy:return
   if repair and self.session:self.log("Stop eerst het livebeeld voordat je go2rtc herstelt.");return
+  if repair:self.discard_warm()
   self.go_busy=True;self.go_status.set("go2rtc: controleren / installeren…")
   def work():
    try:
@@ -318,6 +533,9 @@ class App:
    self.log('Aanbellen genegeerd: geselecteerde camera komt niet overeen met de deurbel ('+self.device.get()+').');return
   self.request_camera_cast('ECHT AANBELLEN')
  def start(self,test,preview_only=False):
+  if not preview_only and not self.session and self.profile.get() in ("Snel","Gebalanceerd","Stabiel"):
+   direct=self.profile.get()=="Snel" or any("[DLNA" in n for n in self.selected_names())
+   if direct!=(self.transport.get()=="go2rtc MP4 (experiment)"):self.apply_profile(self.profile.get())
   if self.transport.get()=="go2rtc MP4 (experiment)" and not self.go_ok:
    self.log("go2rtc nog niet gereed. Wacht op status Gereed en probeer opnieuw; HLS blijft beschikbaar.")
    if not self.go_busy:self.ensure_go2rtc()
@@ -342,7 +560,7 @@ class App:
      sock.connect((str(cast.cast_info.host),8009));ip=sock.getsockname()[0]
    sid=secrets.token_urlsafe(18);folder=self.base/self.token/sid;folder.mkdir();self.session={'id':sid,'folder':folder,'cast':None if preview_only else cast,'test':test,'preview':preview_only,'duration':duration,'start':time.monotonic(),'sent':False,'ff':None,'target':primary,'targets':targets,'buffer_segments':cast_profile(self.castmode.get())[1],'segment_seconds':cast_profile(self.castmode.get())[0],'camera':self.device.get(),'extras':[], 'sn':sn}
    if self.transport.get()=='go2rtc MP4 (experiment)':
-    self.session['local']=localstream.LocalStream(ROOT,folder);self.log('go2rtc gestart: API en RTSP alleen op deze pc; experimentele MP4-uitvoer.')
+    self.session['local']=self.acquire_local(folder);self.log('go2rtc gestart: API en RTSP alleen op deze pc; experimentele MP4-uitvoer.')
    if ip and not self.server:
     base=self.base; prefix='/'+self.token+'/';app=self
     class Handler(SimpleHTTPRequestHandler):
@@ -404,6 +622,7 @@ class App:
     self.server=ThreadingHTTPServer((ip,0),Handler);self.server.bridge_queue=self.q;threading.Thread(target=self.server.serve_forever,daemon=True).start()
    self.session['url']=f'http://{ip}:{self.server.server_port}/{self.token}/{sid}/live.'+('mp4' if self.session.get('local') else 'm3u8') if ip and self.server else None
    self.source.configure(text='BRON: TESTVIDEO (geen camera)' if test else 'BRON: EUFY CAMERA — '+self.device.get());self.media_info.configure(text='Codec: — | Bronresolutie: — | FPS: —' if not test else 'Testbron: 640 × 360');self.show_preview()
+   self.session['camera_request']=time.monotonic();self.log(f"Performance: camera-opdracht na {self.session['camera_request']-self.session['start']:.2f} s voorbereiding.")
    self.send(dict(cmd='start',sn=sn,id=sid,folder=str(folder),cast=not preview_only or bool(self.session.get('local')),duration=duration,segment_seconds=self.session['segment_seconds'],publish=self.session['local'].publish if self.session.get('local') else None))
    if not preview_only:
     self.prepare_cast(self.session)
@@ -417,7 +636,7 @@ class App:
    try:self.previewproc.terminate()
    except Exception:pass
    self.previewproc=None
-  self.previewlabel.configure(image=self.blank,text='Geen videobeeld',compound='center');self.source.configure(text='BRON: GEEN');self.previewimg=None;self.media_info.configure(text='Codec: — | Bronresolutie: — | FPS: —')
+  self.previewlabel.configure(image=self.blank,text='Geen videobeeld',compound='center');self.source.configure(text='BRON: GEEN');self.previewimg=None;self.preview_raw=None;self.media_info.configure(text='Codec: — | Bronresolutie: — | FPS: —')
   with self.previewlock:self.previewframe=None
   if s['ff']:s['ff'].terminate()
   if not s['test']:
@@ -429,13 +648,15 @@ class App:
     elif c and c.media_controller.status.content_id==s['url']:c.media_controller.stop()
    except Exception:pass
   if s.get('local'):s['local'].close()
+  if s.get('warm_dir'):shutil.rmtree(s['warm_dir'],ignore_errors=True)
+  if not self.closed:self.r.after(2000,self.update_warm)
   shutil.rmtree(s['folder'],ignore_errors=True);self.r.after(2000,lambda folder=s['folder']:shutil.rmtree(folder,ignore_errors=True));self.log('Stream gestopt: '+reason)
  def poll(self):
   if self.closed:return
   while not self.q.empty():
    m=self.q.get();t=m.get('type')
    if t=='goresult':
-    self.go_busy=False;self.go_ok=m['ok'];self.go_status.set('go2rtc: Gereed' if self.go_ok else 'go2rtc: installatie mislukt');self.log(m['message'])
+    self.go_busy=False;self.go_ok=m['ok'];self.go_status.set('go2rtc: Gereed' if self.go_ok else 'go2rtc: installatie mislukt');self.log(m['message']);self.r.after_idle(self.update_warm)
    elif t=='lan':
     self.lan_busy=False;self.lan_rows=m['rows'];self.lan_notes=m['notes'];self.render_lan();self.log(f"LAN: {len(self.lan_rows)} apparaten. "+' '.join(self.lan_notes))
    elif t=='device':
@@ -469,6 +690,8 @@ class App:
     self.route_status.set('P2P: '+m.get('route','Onbekend')+' '+m.get('host',''));self.log('P2P-route: '+m.get('route','Onbekend')+' '+m.get('host',''))
    elif t=='metadata':
     if self.session and self.session['id']==m.get('id'):
+     self.log(f"Performance: camera-metadata na {time.monotonic()-self.session.get('camera_request',self.session['start']):.2f} s sinds camera-opdracht.")
+     self.session['source_size']=(m.get('width'),m.get('height'))
      self.media_info.configure(text=f"Codec: {m.get('codec','?')} | Bronresolutie: {m.get('width','?')} × {m.get('height','?')} | Bron-FPS: {m.get('fps','?')}")
    elif t=='streamerror':
     if self.session and self.session['id']==m.get('id'):self.log('Eufy streamstart mislukt: '+m['message']);self.stop('Eufy streamstart mislukt')
@@ -500,7 +723,7 @@ class App:
     frame=self.previewframe;self.previewframe=None
    if frame and frame[0]==s['id'] and frame[1]==('test' if s['test'] else 'camera'):
     if s['preview']:
-     self.previewimg=tk.PhotoImage(data=b'P6\n640 360\n255\n'+frame[2],format='PPM');self.previewlabel.configure(image=self.previewimg,text='')
+     self.preview_raw=frame[2];self.draw_preview()
     else:self.previewlabel.configure(image=self.blank,text='CAST → '+', '.join(name for name,c in s['targets']),compound='center')
     if 'shown' not in s:self.log(f'Eerste echte cameraframe ontvangen na {now-s["start"]:.1f} s; '+('Windows-weergave' if s['preview'] else 'Cast-uitvoer naar '+s['target']));s['shown']=now
     s['lastframe']=now
@@ -580,7 +803,7 @@ class App:
    elif ('shown' not in s and now-s['start']>35) or ('shown' in s and s['cast'] is None and now-s['shown']>s['duration']) or ('cast_playing' in s and now-s['cast_playing']>s['duration']):self.log('Geen beeld binnen 35 seconden.' if 'shown' not in s else 'Weergaveduur verstreken.');self.stop('Starttimeout of weergaveduur')
   self.r.after(70,self.poll)
  def close(self):
-  self.save_now();self.closed=True;self.stop()
+  self.save_now();self.closed=True;self.stop();self.discard_warm()
   if self.proc:
    try:self.send({'cmd':'quit'});self.proc.wait(timeout=5)
    except Exception:self.proc.terminate()
